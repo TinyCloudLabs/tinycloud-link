@@ -24,6 +24,13 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
+      # TC-962: scripts/phala-prelaunch.sh is Phala's official pre-launch script, copied byte
+      # for byte from Dstack-TEE/dstack-examples phala-cloud-prelaunch-script/prelaunch.sh.
+      - name: Check the vendored Phala pre-launch script
+        run: |
+          echo "c452d7122315255914858880fa3d7931f965f57d04631ead4b7164736bcd0765  scripts/phala-prelaunch.sh" | sha256sum --check --strict
+          bash -n scripts/phala-prelaunch.sh
+
       - name: Install dependencies
         run: npm ci
 

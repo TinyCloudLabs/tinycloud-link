@@ -286,6 +286,39 @@ docker run -p 3000:3000 --env-file .env tinycloud/tinycloud-link
 
 This build does not attempt any live ACME or DNS calls, and does not deploy to Phala -- both require credentials/auth that only a human on the team holds (see the two blockers above).
 
+### OS image and pre-launch script (TC-962)
+
+The CVM runs the dstack OS image **`dstack-0.6.6`**, hash `5aa762ee7cddc62174c13e1081d56f7ab2a9aebc513973a1d63b3775fda250ec`. There is no deploy workflow in this repo, so the commands below are run by an operator with the Phala CLI (`npm install -g phala@1.1.21`, `PHALA_CLOUD_API_KEY` set in the shell).
+
+`scripts/phala-prelaunch.sh` is Phala's official pre-launch script, copied byte for byte from Dstack-TEE/dstack-examples `phala-cloud-prelaunch-script/prelaunch.sh` (sha256 `c452d7122315255914858880fa3d7931f965f57d04631ead4b7164736bcd0765`, checked in CI). It runs before the containers start, logs in to a private registry if `DSTACK_DOCKER_*` is set (not needed today: both images are public), and keeps Docker's config in a writable folder, which the read-only dstack 0.6 root file system needs. To update it, copy the new upstream file unchanged and update the hash here and in `ci.yml`.
+
+Every deploy that updates the CVM passes it:
+
+```bash
+phala deploy --cvm-id "$CVM_ID" \
+  --compose docker-compose.phala.yml \
+  --pre-launch-script scripts/phala-prelaunch.sh \
+  -e "$SECRETS_ENV_FILE" \
+  --wait
+```
+
+`$SECRETS_ENV_FILE` is the operator's local copy of the sealed secrets from step 3 above, kept in the vault and never committed. New CVMs also get `--image dstack-0.6.6`.
+
+#### Switching an existing CVM from dstack 0.5 to 0.6.6
+
+There is no way back from 0.6 to 0.5, and Phala keeps no copy of the disk. Do these steps in order:
+
+1. **Check the current image.** `phala cvms get "$CVM_ID" --json | jq '.os'` must show a production `dstack-0.5.x` image (`is_dev: false`). Note its name and hash. If it shows anything else, stop.
+2. **Install the new pre-launch script while still on 0.5.** Run the deploy command above. Note the UTC time just before you run it. Wait until `curl https://api.tinycloud.link/health` is OK.
+3. **Take a fresh backup and prove it restores.** The backup sidecar takes a backup when it starts, so step 2 produces one. Wait until R2 holds a `tinycloud-link/tinycloud_link-<stamp>.dump.age` whose stamp is later than the time you noted. Then run the restore drill (`scripts/link-restore-drill.sh`, see "Restore drill" below) and compare the row counts with production.
+4. **Switch the OS.**
+   ```bash
+   phala api /cvms/"$CVM_ID"/os-image --method PATCH --field os_image_name=dstack-0.6.6
+   ```
+   Phala then shuts the CVM down, swaps the image and boots it again.
+5. **Wait for it to come back.** For up to about 20 minutes, repeat `phala cvms get "$CVM_ID" --json | jq '{status, os}'` until `status` is `running`, `os.name` is `dstack-0.6.6` and `os.os_image_hash` matches the hash above.
+6. **Check the service.** Run `curl https://api.tinycloud.link/health` and `curl https://api.tinycloud.link/attestation`. Check that a tunnel name still resolves through the Worker front, and that the backup sidecar uploads again.
+
 ## Backups and restore drill
 
 Phala keeps no copy of a CVM's disk, so the Postgres volume (`tinycloud-link-postgres-data`: `names`, `acme_account`, `cert_issuances`) exists only on the CVM. The `postgres-backup` sidecar in `docker-compose.phala.yml` copies it off:
