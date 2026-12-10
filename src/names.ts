@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as x509 from "@peculiar/x509";
 import { isPrivateAddress } from "./ip.js";
 import { isSupportedSubject, verifySignedPayload } from "./crypto-verify.js";
@@ -21,6 +22,24 @@ export function remoteFqdnForName(name: string): string {
 }
 
 const NAME_LABEL_PATTERN = /^[a-z0-9]([a-z0-9-]{1,30}[a-z0-9])?$/;
+export const GENERATED_NAME_PATTERN = /^tc-[a-z2-7]{12}$/;
+const GENERATED_NAME_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+export function isGeneratedNameLabel(name: string): boolean {
+  return GENERATED_NAME_PATTERN.test(name.toLowerCase());
+}
+
+/**
+ * Generates a DNS-safe random node label (`tc-<12 lowercase base32 chars>`).
+ */
+export function generateNameLabel(): string {
+  const bytes = randomBytes(12);
+  let suffix = "";
+  for (const byte of bytes) {
+    suffix += GENERATED_NAME_ALPHABET[byte & 31];
+  }
+  return `tc-${suffix}`;
+}
 
 // Reserved so a claimed name can never collide with infrastructure, the
 // zone apex, or a future first-party subdomain under local.tinycloud.link.
