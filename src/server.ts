@@ -6,6 +6,7 @@ import {
   NameError,
   assertCsrMatchesDomain,
   fqdnForName,
+  isGeneratedNameLabel,
   validateCertRequest,
   validateNameClaim,
   validateNameDelete,
@@ -15,9 +16,11 @@ import {
 } from "./names.js";
 import type { CertRateLimiter, NameStore } from "./storage.js";
 import { DEFAULT_API_HOSTNAME, createTunnelMiddleware } from "./tunnel/host-router.js";
+import type { TunnelQuotaLimiter } from "./tunnel/rate-limit.js";
 import type { TunnelRegistry } from "./tunnel/registry.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_NAME_RELEASE_COOLDOWN_MS = 7 * DAY_MS;
 
 export interface ServerConfig {
   nameStore: NameStore;
@@ -27,8 +30,14 @@ export interface ServerConfig {
   attestationDocument?: string;
   certRateLimitPerDay?: number;
   nameUpdateRateLimitPerDay?: number;
+  /** When true, new name claims must match the generated format `tc-<12 base32 chars>`. */
+  generatedNamesOnly?: boolean;
+  /** How long a released name remains reserved for its prior subject (ms). Defaults to 7 days. Set 0 to disable. */
+  nameReleaseCooldownMs?: number;
   /** When set, requests whose Host header names a claimed tunnel (rather than `apiHostname`) are proxied through it. Omit to leave tunnel routing disabled entirely (no behavior change to the /v1 API). */
   tunnelRegistry?: TunnelRegistry;
+  /** Per-name request and byte quota limiter for proxied tunnel traffic. */
+  tunnelQuotaLimiter?: TunnelQuotaLimiter;
   /** The control-plane API's own hostname, exempted from tunnel routing. Defaults to "api.tinycloud.link". */
   apiHostname?: string;
   /** Max bytes accepted for a proxied tunnel request body. Defaults to protocol.ts's DEFAULT_MAX_BODY_BYTES (25MB); overridable via the TUNNEL_MAX_BODY_BYTES env var (see index.ts). */
@@ -36,12 +45,9 @@ export interface ServerConfig {
   /**
    * Shared secret proving a request's X-Forwarded-Host header actually came
    * from the Cloudflare Worker front (see worker/, and README's "Cloudflare
-   * Worker front" section) rather than a caller spoofing it directly against
-   * this process. When set, a request presenting a matching X-Front-Secret
-   * is routed by X-Forwarded-Host instead of Host; otherwise (unset, or
-   * present but not matching) X-Forwarded-Host is ignored entirely and
-   * routing falls back to Host, unchanged from before the Worker front
-   * existed. Set via the TUNNEL_FRONT_SECRET env var (see index.ts).
+   * Worker front" section). When set, a request presenting a matching
+   * X-Front-Secret is routed by X-Forwarded-Host instead of Host. Set via the
+   * TUNNEL_FRONT_SECRET env var (see index.ts).
    */
   tunnelFrontSecret?: string;
 }
@@ -56,6 +62,8 @@ export function createServer(config: ServerConfig): Hono {
   const app = new Hono();
   const rateLimit = config.certRateLimitPerDay ?? 5;
   const nameUpdateRateLimit = config.nameUpdateRateLimitPerDay ?? 30;
+  const generatedNamesOnly = config.generatedNamesOnly ?? false;
+  const nameReleaseCooldownMs = config.nameReleaseCooldownMs ?? DEFAULT_NAME_RELEASE_COOLDOWN_MS;
 
   if (config.tunnelRegistry) {
     app.use(
@@ -64,6 +72,7 @@ export function createServer(config: ServerConfig): Hono {
         apiHostname: config.apiHostname ?? DEFAULT_API_HOSTNAME,
         maxBodyBytes: config.tunnelMaxBodyBytes,
         frontSecret: config.tunnelFrontSecret,
+        quotaLimiter: config.tunnelQuotaLimiter,
       })
     );
   }
@@ -104,6 +113,9 @@ export function createServer(config: ServerConfig): Hono {
     }
 
     const existing = await config.nameStore.get(claim.name);
+    if (!existing && generatedNamesOnly && !isGeneratedNameLabel(claim.name)) {
+      return c.json({ error: "only generated names (tc-<12 base32 chars>) are accepted" }, 400);
+    }
     if (existing && existing.subject !== claim.subject) {
       return c.json({ error: "name already claimed by a different subject" }, 409);
     }
@@ -116,6 +128,20 @@ export function createServer(config: ServerConfig): Hono {
     }
     if (!verified) {
       return c.json({ error: "invalid record signature" }, 401);
+    }
+
+    if (!existing && nameReleaseCooldownMs > 0 && config.nameStore.getCooldown) {
+      const cooldown = await config.nameStore.getCooldown(claim.name);
+      if (
+        cooldown &&
+        Date.parse(cooldown.cooldownUntil) > Date.now() &&
+        cooldown.previousSubject !== claim.subject
+      ) {
+        return c.json(
+          { error: "name is in release cooldown", cooldownUntil: cooldown.cooldownUntil },
+          409
+        );
+      }
     }
 
     const recentUpdates = await config.rateLimiter.countRecentIssuances(
@@ -137,6 +163,9 @@ export function createServer(config: ServerConfig): Hono {
       return c.json({ error: "stale record sequence" }, 409);
     }
 
+    if (config.nameStore.clearCooldown) {
+      await config.nameStore.clearCooldown(claim.name);
+    }
     await config.dnsProvider.upsertAddressRecords(fqdnForName(claim.name), claim.lanIps);
     await config.rateLimiter.recordIssuance(nameUpdateRateLimitKey(claim.name));
 
@@ -185,6 +214,15 @@ export function createServer(config: ServerConfig): Hono {
     }
 
     await config.dnsProvider.deleteAddressRecords(fqdnForName(del.name));
+    if (nameReleaseCooldownMs > 0 && config.nameStore.recordCooldown) {
+      const releasedAtMs = Date.now();
+      await config.nameStore.recordCooldown({
+        name: del.name,
+        previousSubject: del.subject,
+        releasedAt: new Date(releasedAtMs).toISOString(),
+        cooldownUntil: new Date(releasedAtMs + nameReleaseCooldownMs).toISOString(),
+      });
+    }
 
     return c.json({ status: "deleted" });
   });

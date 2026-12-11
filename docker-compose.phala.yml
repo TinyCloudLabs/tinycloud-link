@@ -62,6 +62,10 @@ services:
       # build of this image since TC-85 merged. This secret only gates
       # whether X-Forwarded-Host is trusted for routing by tunnel name.
       - TUNNEL_FRONT_SECRET=${TUNNEL_FRONT_SECRET}
+      - TUNNEL_NAME_REQ_LIMIT_PER_HOUR=${TUNNEL_NAME_REQ_LIMIT_PER_HOUR:-10000}
+      - TUNNEL_NAME_BYTES_LIMIT_PER_DAY=${TUNNEL_NAME_BYTES_LIMIT_PER_DAY:-536870912}
+      - GENERATED_NAMES_ONLY=${GENERATED_NAMES_ONLY:-true}
+      - NAME_RELEASE_COOLDOWN_MS=${NAME_RELEASE_COOLDOWN_MS:-604800000}
     depends_on:
       postgres:
         condition: service_healthy

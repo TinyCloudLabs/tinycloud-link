@@ -5,10 +5,12 @@ import type {
   NameRecordRow,
   NameStore,
   PutResult,
+  ReleasedNameRow,
 } from "../storage.js";
 
 export class InMemoryNameStore implements NameStore {
   private readonly rows = new Map<string, NameRecordRow>();
+  private readonly cooldowns = new Map<string, ReleasedNameRow>();
 
   async get(name: string): Promise<NameRecordRow | null> {
     return this.rows.get(name) ?? null;
@@ -29,6 +31,18 @@ export class InMemoryNameStore implements NameStore {
     if (existing.sequence >= sequence) return "stale";
     this.rows.delete(name);
     return "deleted";
+  }
+
+  async getCooldown(name: string): Promise<ReleasedNameRow | null> {
+    return this.cooldowns.get(name) ?? null;
+  }
+
+  async recordCooldown(row: ReleasedNameRow): Promise<void> {
+    this.cooldowns.set(row.name, { ...row });
+  }
+
+  async clearCooldown(name: string): Promise<void> {
+    this.cooldowns.delete(name);
   }
 
   async close(): Promise<void> {}

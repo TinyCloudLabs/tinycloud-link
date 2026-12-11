@@ -1,5 +1,13 @@
 import pg from "pg";
-import type { AcmeAccountStore, CertRateLimiter, DeleteResult, NameRecordRow, NameStore, PutResult } from "./storage.js";
+import type {
+  AcmeAccountStore,
+  CertRateLimiter,
+  DeleteResult,
+  NameRecordRow,
+  NameStore,
+  PutResult,
+  ReleasedNameRow,
+} from "./storage.js";
 
 const { Pool } = pg;
 
@@ -23,6 +31,16 @@ export class PostgresNameStore implements NameStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_names_subject ON names(subject);
+
+      CREATE TABLE IF NOT EXISTS released_names (
+        name TEXT PRIMARY KEY,
+        previous_subject TEXT NOT NULL,
+        released_at TIMESTAMPTZ NOT NULL,
+        cooldown_until TIMESTAMPTZ NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_released_names_cooldown_until
+        ON released_names(cooldown_until);
     `);
   }
 
@@ -79,6 +97,44 @@ export class PostgresNameStore implements NameStore {
 
     const existing = await this.pool.query("SELECT 1 FROM names WHERE name = $1", [name]);
     return existing.rowCount && existing.rowCount > 0 ? "stale" : "not_found";
+  }
+
+  async getCooldown(name: string): Promise<ReleasedNameRow | null> {
+    const result = await this.pool.query<{
+      name: string;
+      previous_subject: string;
+      released_at: Date;
+      cooldown_until: Date;
+    }>(
+      "SELECT name, previous_subject, released_at, cooldown_until FROM released_names WHERE name = $1",
+      [name]
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      name: row.name,
+      previousSubject: row.previous_subject,
+      releasedAt: row.released_at.toISOString(),
+      cooldownUntil: row.cooldown_until.toISOString(),
+    };
+  }
+
+  async recordCooldown(row: ReleasedNameRow): Promise<void> {
+    await this.pool.query(
+      `
+      INSERT INTO released_names (name, previous_subject, released_at, cooldown_until)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (name) DO UPDATE SET
+        previous_subject = EXCLUDED.previous_subject,
+        released_at = EXCLUDED.released_at,
+        cooldown_until = EXCLUDED.cooldown_until
+      `,
+      [row.name, row.previousSubject, row.releasedAt, row.cooldownUntil]
+    );
+  }
+
+  async clearCooldown(name: string): Promise<void> {
+    await this.pool.query("DELETE FROM released_names WHERE name = $1", [name]);
   }
 
   async close(): Promise<void> {

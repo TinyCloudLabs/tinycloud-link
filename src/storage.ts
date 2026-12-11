@@ -6,6 +6,13 @@ export interface NameRecordRow {
   updatedAt: string;
 }
 
+export interface ReleasedNameRow {
+  name: string;
+  previousSubject: string;
+  releasedAt: string;
+  cooldownUntil: string;
+}
+
 export type PutResult = "created" | "updated" | "stale";
 export type DeleteResult = "deleted" | "stale" | "not_found";
 
@@ -14,6 +21,9 @@ export interface NameStore {
   get(name: string): Promise<NameRecordRow | null>;
   put(row: NameRecordRow): Promise<PutResult>;
   delete(name: string, sequence: number): Promise<DeleteResult>;
+  getCooldown?(name: string): Promise<ReleasedNameRow | null>;
+  recordCooldown?(row: ReleasedNameRow): Promise<void>;
+  clearCooldown?(name: string): Promise<void>;
   close(): Promise<void>;
 }
 

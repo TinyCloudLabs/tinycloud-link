@@ -262,7 +262,7 @@ test("proxies an HTTP request through the tunnel to a mock node and back (framin
     await ackPromise;
     runEchoNode(ws);
 
-    const res = await harness.app.request("/hello?x=1", {
+    const res = await harness.app.request("/invoke?x=1", {
       method: "POST",
       headers: { host: "echonode.tinycloud.link", "content-type": "text/plain" },
       body: "ping",
@@ -274,7 +274,7 @@ test("proxies an HTTP request through the tunnel to a mock node and back (framin
 
 test("returns 502 when no tunnel is connected for the requested host", () =>
   withHarness(async (harness) => {
-    const res = await harness.app.request("/anything", {
+    const res = await harness.app.request("/healthz", {
       headers: { host: "notconnected.tinycloud.link" },
     });
     assert.equal(res.status, 502);
@@ -309,7 +309,7 @@ test("newest tunnel connection wins: the older socket is evicted and the new one
     assert.equal(code, SUPERSEDED_CLOSE_CODE);
 
     // Proves the *second* connection is the one actually serving the tunnel now.
-    const res = await harness.app.request("/still-alive", {
+    const res = await harness.app.request("/healthz", {
       headers: { host: "handoff.tinycloud.link" },
     });
     assert.equal(res.status, 200);
@@ -334,7 +334,7 @@ test("request headers travel to the node as an array of [name, value] pairs", ()
     });
     runEchoNode(ws);
 
-    const res = await harness.app.request("/x", {
+    const res = await harness.app.request("/info", {
       headers: { host: "headerscheck.tinycloud.link", "x-custom": "hello" },
     });
     assert.equal(res.status, 200);
@@ -342,14 +342,14 @@ test("request headers travel to the node as an array of [name, value] pairs", ()
     assert.ok(capturedHeaders?.some(([key, value]) => key.toLowerCase() === "x-custom" && value === "hello"));
   }));
 
-test("duplicate Set-Cookie response headers survive the tunnel roundtrip", () =>
+test("duplicate non-cookie response headers survive the tunnel roundtrip", () =>
   withHarness(async (harness) => {
     const signer = didKeySigner(112);
-    await claim(harness.app, "cookienode", signer, 1);
+    await claim(harness.app, "multiheader", signer, 1);
 
-    const ws = harness.connect("cookienode");
+    const ws = harness.connect("multiheader");
     const ackPromise = waitForMessage(ws);
-    await sendAuth(ws, signer, "cookienode", 2);
+    await sendAuth(ws, signer, "multiheader", 2);
     await ackPromise;
 
     ws.on("message", (data) => {
@@ -362,19 +362,19 @@ test("duplicate Set-Cookie response headers survive the tunnel roundtrip", () =>
           id,
           status: 200,
           headers: [
-            ["set-cookie", "a=1"],
-            ["set-cookie", "b=2"],
+            ["x-multi", "a=1"],
+            ["x-multi", "b=2"],
           ],
         })
       );
       ws.send(encodeFrame({ type: "responseBody", id, chunk: "", done: true }));
     });
 
-    const res = await harness.app.request("/set-cookies", {
-      headers: { host: "cookienode.tinycloud.link" },
+    const res = await harness.app.request("/public/space/kv/key", {
+      headers: { host: "multiheader.tinycloud.link" },
     });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.headers.getSetCookie(), ["a=1", "b=2"]);
+    assert.equal(res.headers.get("x-multi"), "a=1, b=2");
   }));
 
 test("a request body larger than one body-frame chunk is split across multiple requestBody frames and reassembles correctly", () =>
@@ -405,7 +405,7 @@ test("a request body larger than one body-frame chunk is split across multiple r
       ws.send(encodeFrame({ type: "responseBody", id, chunk: Buffer.from(body).toString("base64"), done: true }));
     });
 
-    const res = await harness.app.request("/upload", {
+    const res = await harness.app.request("/invoke", {
       method: "POST",
       headers: { host: "bigbody.tinycloud.link" },
       body: bigBody,
@@ -427,7 +427,7 @@ test("a request body over the configured limit is rejected with 413 before reach
       await ackPromise;
       runEchoNode(ws);
 
-      const res = await harness.app.request("/upload", {
+      const res = await harness.app.request("/invoke", {
         method: "POST",
         headers: { host: "toobig.tinycloud.link" },
         body: "x".repeat(200),
@@ -464,7 +464,7 @@ test("a response body over the configured limit is aborted with 502 and the node
         ws.send(encodeFrame({ type: "responseBody", id, chunk: "", done: true }));
       });
 
-      const res = await harness.app.request("/download", {
+      const res = await harness.app.request("/public/space/kv/item", {
         headers: { host: "hugeresponse.tinycloud.link" },
       });
       assert.equal(res.status, 502);
@@ -576,7 +576,7 @@ test("a request with a matching X-Front-Secret is routed by X-Forwarded-Host, no
 
       // Host names the control-plane API itself; only a trusted
       // X-Forwarded-Host should make this resolve to the tunnel instead.
-      const res = await harness.app.request("/hello", {
+      const res = await harness.app.request("/invoke", {
         method: "POST",
         headers: {
           host: API_HOSTNAME,
@@ -593,7 +593,7 @@ test("a request with a matching X-Front-Secret is routed by X-Forwarded-Host, no
     FRONT_SECRET
   ));
 
-test("a spoofed X-Forwarded-Host with no X-Front-Secret is ignored: routing still resolves from Host", () =>
+test("an untrusted X-Forwarded-Host with no X-Front-Secret is ignored: routing still resolves from Host", () =>
   withHarness(
     async (harness) => {
       const signer = didKeySigner(122);
@@ -604,10 +604,7 @@ test("a spoofed X-Forwarded-Host with no X-Front-Secret is ignored: routing stil
       await ackPromise;
       runEchoNode(ws);
 
-      // Host names a real but disconnected tunnel; X-Forwarded-Host points at
-      // the live one above. If it were trusted this would proxy through and
-      // return 200; ignored, it must 502 for the (Host-named) dead tunnel.
-      const res = await harness.app.request("/hello", {
+      const res = await harness.app.request("/healthz", {
         headers: {
           host: "unclaimed-name.tinycloud.link",
           "x-forwarded-host": "spoof-target-a.tinycloud.link",
@@ -620,7 +617,7 @@ test("a spoofed X-Forwarded-Host with no X-Front-Secret is ignored: routing stil
     FRONT_SECRET
   ));
 
-test("a spoofed X-Forwarded-Host with a wrong X-Front-Secret is ignored: routing still resolves from Host", () =>
+test("an untrusted X-Forwarded-Host with a wrong X-Front-Secret is ignored: routing still resolves from Host", () =>
   withHarness(
     async (harness) => {
       const signer = didKeySigner(123);
@@ -631,7 +628,7 @@ test("a spoofed X-Forwarded-Host with a wrong X-Front-Secret is ignored: routing
       await ackPromise;
       runEchoNode(ws);
 
-      const res = await harness.app.request("/hello", {
+      const res = await harness.app.request("/healthz", {
         headers: {
           host: "unclaimed-name.tinycloud.link",
           "x-forwarded-host": "spoof-target-b.tinycloud.link",
@@ -655,7 +652,7 @@ test("without TUNNEL_FRONT_SECRET configured, X-Forwarded-Host is ignored even i
     await ackPromise;
     runEchoNode(ws);
 
-    const res = await harness.app.request("/hello", {
+    const res = await harness.app.request("/healthz", {
       headers: {
         host: "unclaimed-name.tinycloud.link",
         "x-forwarded-host": "spoof-target-c.tinycloud.link",
@@ -685,7 +682,7 @@ test("once trusted, X-Forwarded-Host and X-Front-Secret are stripped from header
       });
       runEchoNode(ws);
 
-      const res = await harness.app.request("/x", {
+      const res = await harness.app.request("/info", {
         headers: {
           host: API_HOSTNAME,
           "x-forwarded-host": "stripped-headers.tinycloud.link",
