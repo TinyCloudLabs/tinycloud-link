@@ -1,6 +1,6 @@
 import type { DnsProvider } from "./provider.js";
 
-/** In-memory fake used by tests; never talks to a real DNS API. */
+/** In-memory DNS provider used by tests. */
 export class InMemoryDnsProvider implements DnsProvider {
   readonly addressRecords = new Map<string, string[]>();
   readonly txtRecords = new Map<string, { fqdn: string; value: string }>();
