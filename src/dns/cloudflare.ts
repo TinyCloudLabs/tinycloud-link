@@ -6,6 +6,7 @@ export interface CloudflareDnsProviderOptions {
   apiToken: string;
   zoneId: string;
   ttl?: number;
+  fetch?: typeof fetch;
 }
 
 interface CloudflareResponse<T> {
@@ -20,7 +21,11 @@ interface CloudflareDnsRecord {
 
 /** Production DNS provider for the zone that owns *.local.tinycloud.link. */
 export class CloudflareDnsProvider implements DnsProvider {
-  constructor(private readonly opts: CloudflareDnsProviderOptions) {}
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(private readonly opts: CloudflareDnsProviderOptions) {
+    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  }
 
   async upsertAddressRecords(fqdn: string, ips: string[]): Promise<void> {
     await this.deleteAddressRecords(fqdn);
@@ -79,7 +84,7 @@ export class CloudflareDnsProvider implements DnsProvider {
   }
 
   private async request<T>(path: string, init: RequestInit): Promise<CloudflareResponse<T>> {
-    const response = await fetch(`${CLOUDFLARE_API_BASE}${path}`, {
+    const response = await this.fetchImpl(`${CLOUDFLARE_API_BASE}${path}`, {
       ...init,
       headers: {
         Authorization: `Bearer ${this.opts.apiToken}`,

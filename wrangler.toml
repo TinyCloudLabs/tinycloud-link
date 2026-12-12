@@ -1,0 +1,25 @@
+name = "tinycloud-link"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# account_id and real database_id are omitted here; inject via wrangler.deploy.toml
+# or Cloudflare environment variables at deploy time.
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tinycloud-link-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[durable_objects.bindings]]
+name = "TUNNEL_ROOMS"
+class_name = "TunnelRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TunnelRoom"]
