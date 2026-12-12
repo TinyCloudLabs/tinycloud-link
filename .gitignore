@@ -1,5 +1,8 @@
 node_modules/
 dist/
+public/
 .env
+.dev.vars
 *.log
 .wrangler/
+wrangler.deploy.toml

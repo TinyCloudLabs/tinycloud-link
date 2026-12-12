@@ -1,58 +1,59 @@
 import { webcrypto } from "node:crypto";
-import forge from "node-forge";
 import * as x509 from "@peculiar/x509";
 
 x509.cryptoProvider.set(webcrypto as unknown as Crypto);
 
-/** A SAN entry: a bare string becomes a dNSName; an object passes through to forge as-is. */
-export type TestAltName = string | { type: number; value?: string; ip?: string };
+export type TestAltName =
+  | string
+  | { type: "dns" | "ip" | "url" | "email"; value: string };
 
-/** Builds a real PKCS#10 CSR PEM for tests, without shelling out to openssl. */
-export function createTestCsr(commonName: string, altNames: TestAltName[] = [commonName]): string {
-  const keys = forge.pki.rsa.generateKeyPair(2048);
-  const csr = forge.pki.createCertificationRequest();
-  csr.publicKey = keys.publicKey;
-  csr.setSubject([{ name: "commonName", value: commonName }]);
-  csr.setAttributes([
-    {
-      name: "extensionRequest",
-      extensions: [
-        {
-          name: "subjectAltName",
-          altNames: altNames.map((entry) =>
-            typeof entry === "string" ? { type: 2, value: entry } : entry
-          ),
-        },
-      ],
-    },
-  ]);
-  csr.sign(keys.privateKey, forge.md.sha256.create());
-  return forge.pki.certificationRequestToPem(csr);
+function mapAltNames(altNames: TestAltName[]): x509.JsonGeneralName[] {
+  return altNames.map((entry) =>
+    typeof entry === "string"
+      ? { type: "dns", value: entry }
+      : { type: entry.type, value: entry.value }
+  );
 }
 
-/**
- * Builds a real PKCS#10 CSR PEM with an ECDSA P-256 key for tests. node-forge
- * cannot generate (or even parse) EC CSRs, so this uses @peculiar/x509 +
- * Node's WebCrypto directly -- the same library production code now uses to
- * validate CSRs (see assertCsrMatchesDomain in ../names.ts).
- */
+/** Builds a real PKCS#10 RSA-2048 CSR PEM for tests using @peculiar/x509 + WebCrypto. */
+export async function createTestCsr(
+  commonName: string,
+  altNames: TestAltName[] = [commonName]
+): Promise<string> {
+  const keys = await webcrypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const csr = await x509.Pkcs10CertificateRequestGenerator.create({
+    name: `CN=${commonName}`,
+    keys,
+    signingAlgorithm: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    extensions: [new x509.SubjectAlternativeNameExtension(mapAltNames(altNames))],
+  });
+  return csr.toString("pem");
+}
+
+/** Builds a real PKCS#10 ECDSA P-256 CSR PEM for tests using @peculiar/x509 + WebCrypto. */
 export async function createTestEcCsr(
   commonName: string,
-  altNames: string[] = [commonName]
+  altNames: TestAltName[] = [commonName]
 ): Promise<string> {
-  const keys = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
-    "sign",
-    "verify",
-  ]);
+  const keys = await webcrypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  );
   const csr = await x509.Pkcs10CertificateRequestGenerator.create({
     name: `CN=${commonName}`,
     keys,
     signingAlgorithm: { name: "ECDSA", hash: "SHA-256" },
-    extensions: [
-      new x509.SubjectAlternativeNameExtension(
-        altNames.map((value) => ({ type: "dns" as const, value }))
-      ),
-    ],
+    extensions: [new x509.SubjectAlternativeNameExtension(mapAltNames(altNames))],
   });
   return csr.toString("pem");
 }
