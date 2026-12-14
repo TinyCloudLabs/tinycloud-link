@@ -23,7 +23,12 @@ interface FakeAcmeState {
 
 async function createMockAcmeFetch(
   dnsProvider: InMemoryDnsProvider,
-  opts: { failBadNonceOnce?: boolean; failFinalize?: boolean } = {}
+  opts: {
+    failBadNonceOnce?: boolean;
+    failFinalize?: boolean;
+    authorizationsOverride?: string[];
+    authzIdentifier?: { type: string; value: string };
+  } = {}
 ): Promise<{ fetch: typeof fetch; state: FakeAcmeState }> {
   const caKeys = await webcrypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
     "sign",
@@ -160,7 +165,7 @@ async function createMockAcmeFetch(
         JSON.stringify({
           status: "pending",
           identifiers: p.identifiers,
-          authorizations: ["https://fake-acme.test/authz/1"],
+          authorizations: opts.authorizationsOverride ?? ["https://fake-acme.test/authz/1"],
           finalize: "https://fake-acme.test/order/1/finalize",
         }),
         {
@@ -176,7 +181,7 @@ async function createMockAcmeFetch(
     if (url === "https://fake-acme.test/authz/1") {
       return new Response(
         JSON.stringify({
-          identifier: { type: "dns", value: "mynode.local.tinycloud.link" },
+          identifier: opts.authzIdentifier ?? { type: "dns", value: "mynode.local.tinycloud.link" },
           status: authzValid ? "valid" : "pending",
           challenges: [
             {
@@ -396,4 +401,54 @@ test("WebCrypto ACME cleans up DNS-01 TXT records on finalize failure or propaga
     /timed out/
   );
   assert.equal(dnsProvider.txtRecords.size, 0);
+});
+
+test("WebCrypto ACME requires a single authorization matching the requested domain", async () => {
+  const domain = "mynode.local.tinycloud.link";
+  const csrPem = await createTestEcCsr(domain);
+
+  for (const authorizationsOverride of [
+    [],
+    ["https://fake-acme.test/authz/1", "https://fake-acme.test/authz/2"],
+  ]) {
+    const db = createD1();
+    const dnsProvider = new InMemoryDnsProvider();
+    const mock = await createMockAcmeFetch(dnsProvider, { authorizationsOverride });
+    const issuer = new WebCryptoAcmeIssuer({
+      db,
+      dnsProvider,
+      directoryUrl: "https://fake-acme.test/directory",
+      fetch: mock.fetch,
+      pollIntervalMs: 1,
+      checkPropagation: async () => {},
+    });
+    await assert.rejects(
+      () => issuer.issueCertificate({ csrPem, domain }),
+      /expected exactly 1/
+    );
+    assert.equal(dnsProvider.txtRecords.size, 0);
+  }
+
+  for (const authzIdentifier of [
+    { type: "dns", value: "api.tinycloud.link" },
+    { type: "dns", value: "other.local.tinycloud.link" },
+    { type: "ip", value: domain },
+  ]) {
+    const db = createD1();
+    const dnsProvider = new InMemoryDnsProvider();
+    const mock = await createMockAcmeFetch(dnsProvider, { authzIdentifier });
+    const issuer = new WebCryptoAcmeIssuer({
+      db,
+      dnsProvider,
+      directoryUrl: "https://fake-acme.test/directory",
+      fetch: mock.fetch,
+      pollIntervalMs: 1,
+      checkPropagation: async () => {},
+    });
+    await assert.rejects(
+      () => issuer.issueCertificate({ csrPem, domain }),
+      /identifier mismatch/
+    );
+    assert.equal(dnsProvider.txtRecords.size, 0);
+  }
 });

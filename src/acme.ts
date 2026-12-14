@@ -373,23 +373,33 @@ export class WebCryptoAcmeIssuer implements AcmeIssuer {
       throw new Error("ACME newOrder response missing order URL and finalize URL");
     }
 
+    if (!Array.isArray(order.authorizations) || order.authorizations.length !== 1) {
+      const count = Array.isArray(order.authorizations) ? order.authorizations.length : 0;
+      throw new Error(`ACME order returned ${count} authorizations; expected exactly 1 for ${domain}`);
+    }
+    const [authzUrl] = order.authorizations;
+
     const cleanups: Array<() => Promise<void>> = [];
     try {
-      for (const authzUrl of order.authorizations) {
-        const authzRes = await this.signedPost(directory, authzUrl, null, {
-          privateKey: account.privateKey,
-          kid,
-        });
-        const authz = (await authzRes.json()) as AcmeAuthorization;
-        if (authz.status === "valid") continue;
+      const authzRes = await this.signedPost(directory, authzUrl, null, {
+        privateKey: account.privateKey,
+        kid,
+      });
+      const authz = (await authzRes.json()) as AcmeAuthorization;
+      if (authz.identifier?.type !== "dns" || authz.identifier?.value !== domain) {
+        throw new Error(
+          `ACME authorization identifier mismatch: expected dns:${domain}, got ${authz.identifier?.type ?? "unknown"}:${authz.identifier?.value ?? "unknown"}`
+        );
+      }
 
+      if (authz.status !== "valid") {
         const challenge = authz.challenges.find((item) => item.type === "dns-01");
         if (!challenge) {
-          throw new Error(`no dns-01 challenge offered for ${authz.identifier.value}`);
+          throw new Error(`no dns-01 challenge offered for ${domain}`);
         }
 
         const txtValue = await dns01TxtValue(challenge.token, jwkThumbprint);
-        const recordName = `_acme-challenge.${authz.identifier.value}`;
+        const recordName = `_acme-challenge.${domain}`;
         const record = await this.opts.dnsProvider.createTxtRecord(recordName, txtValue);
         cleanups.push(() => this.opts.dnsProvider.deleteTxtRecord(recordName, record.id));
 

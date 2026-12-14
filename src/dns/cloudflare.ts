@@ -1,6 +1,13 @@
 import type { DnsProvider } from "./provider.js";
 
 const CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
+const ALLOWED_LOCAL_FQDN = /^(_acme-challenge\.)?[a-z0-9-]{1,63}\.local\.tinycloud\.link$/;
+
+function assertAllowedFqdn(fqdn: string): void {
+  if (!ALLOWED_LOCAL_FQDN.test(fqdn)) {
+    throw new Error(`DNS record name outside *.local.tinycloud.link scope: ${fqdn}`);
+  }
+}
 
 export interface CloudflareDnsProviderOptions {
   apiToken: string;
@@ -17,17 +24,20 @@ interface CloudflareResponse<T> {
 
 interface CloudflareDnsRecord {
   id: string;
+  name?: string;
 }
 
 /** Production DNS provider for the zone that owns *.local.tinycloud.link. */
 export class CloudflareDnsProvider implements DnsProvider {
   private readonly fetchImpl: typeof fetch;
+  private readonly createdTxtRecords = new Map<string, string>();
 
   constructor(private readonly opts: CloudflareDnsProviderOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
   async upsertAddressRecords(fqdn: string, ips: string[]): Promise<void> {
+    assertAllowedFqdn(fqdn);
     await this.deleteAddressRecords(fqdn);
     for (const ip of ips) {
       const type = ip.includes(":") ? "AAAA" : "A";
@@ -36,31 +46,51 @@ export class CloudflareDnsProvider implements DnsProvider {
   }
 
   async deleteAddressRecords(fqdn: string): Promise<void> {
+    assertAllowedFqdn(fqdn);
     for (const type of ["A", "AAAA"]) {
       const records = await this.listRecords(type, fqdn);
       for (const record of records) {
+        if (typeof record.id !== "string" || record.id.length === 0) {
+          throw new Error("Cloudflare returned an invalid DNS record id");
+        }
+        if (record.name !== undefined && record.name.toLowerCase() !== fqdn) {
+          throw new Error(`Cloudflare returned unexpected DNS record name: ${record.name}`);
+        }
         await this.deleteRecord(record.id);
       }
     }
   }
 
   async createTxtRecord(fqdn: string, value: string): Promise<{ id: string }> {
+    assertAllowedFqdn(fqdn);
     const record = await this.createRecord({
       type: "TXT",
       name: fqdn,
       content: `"${value}"`,
       ttl: 60,
     });
+    if (typeof record?.id !== "string" || record.id.length === 0) {
+      throw new Error("Cloudflare returned an invalid DNS record id");
+    }
+    this.createdTxtRecords.set(record.id, fqdn);
     return { id: record.id };
   }
 
-  async deleteTxtRecord(_fqdn: string, id: string): Promise<void> {
+  async deleteTxtRecord(fqdn: string, id: string): Promise<void> {
+    assertAllowedFqdn(fqdn);
+    const createdFqdn = this.createdTxtRecords.get(id);
+    if (!createdFqdn || createdFqdn !== fqdn) {
+      throw new Error(`Refusing to delete TXT record not created by this request: ${id}`);
+    }
     await this.deleteRecord(id);
+    this.createdTxtRecords.delete(id);
   }
 
   private async listRecords(type: string, name: string): Promise<CloudflareDnsRecord[]> {
+    assertAllowedFqdn(name);
+    const zoneId = encodeURIComponent(this.opts.zoneId);
     const response = await this.request<CloudflareDnsRecord[]>(
-      `/zones/${this.opts.zoneId}/dns_records?type=${type}&name=${encodeURIComponent(name)}`,
+      `/zones/${zoneId}/dns_records?type=${encodeURIComponent(type)}&name=${encodeURIComponent(name)}`,
       { method: "GET" }
     );
     return response.result;
@@ -72,15 +102,18 @@ export class CloudflareDnsProvider implements DnsProvider {
     content: string;
     ttl: number;
   }): Promise<CloudflareDnsRecord> {
+    assertAllowedFqdn(input.name);
+    const zoneId = encodeURIComponent(this.opts.zoneId);
     const response = await this.request<CloudflareDnsRecord>(
-      `/zones/${this.opts.zoneId}/dns_records`,
+      `/zones/${zoneId}/dns_records`,
       { method: "POST", body: JSON.stringify(input) }
     );
     return response.result;
   }
 
   private async deleteRecord(id: string): Promise<void> {
-    await this.request(`/zones/${this.opts.zoneId}/dns_records/${id}`, { method: "DELETE" });
+    const zoneId = encodeURIComponent(this.opts.zoneId);
+    await this.request(`/zones/${zoneId}/dns_records/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
 
   private async request<T>(path: string, init: RequestInit): Promise<CloudflareResponse<T>> {
