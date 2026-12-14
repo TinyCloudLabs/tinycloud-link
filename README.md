@@ -25,7 +25,7 @@ The `tinycloud.link` control plane and HTTPS tunnel relay on Cloudflare Workers,
 
 - `GET /health` -> `{ ok: true }`
 - `GET /terms`, `GET /terms.md` -> Terms of Service (`TOS_VERSION = "2026-12-11"`)
-- `GET /start?node=<did:key>&req=<startRequest>[&name=<label>][&days=<1-365>][&renew=1]` -> OpenKey approval UI
+- `GET /start?node=<did:key>&req=<startRequest>[&name=<label>][&days=<1-3650>][&renew=1]` -> OpenKey approval UI
 - `GET /start/start.js` -> bundled `/start` client script
 - `GET /start/openkey.js` -> bundled OpenKey + OpenCredentials module served from Workers Static Assets
 - `POST /api/v1/onboarding/prepare` -> prepares a SIWE ReCap delegation for OpenKey signing

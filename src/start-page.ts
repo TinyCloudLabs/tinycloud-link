@@ -1,4 +1,4 @@
-// GET /start?node=<did:key>&req=<startRequest>[&name=<label>][&days=<1-365>][&renew=1]
+// GET /start?node=<did:key>&req=<startRequest>[&name=<label>][&days=<1-3650>][&renew=1]
 // Renders the plain-language approval page (no raw SIWE payload box; OpenKey presents the
 // human-readable grant summary during signing).
 

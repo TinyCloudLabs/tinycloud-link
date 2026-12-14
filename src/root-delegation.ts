@@ -17,8 +17,8 @@ export const ROOT_ABILITIES = Object.freeze([
   "tinycloud.link/tunnel",
 ] as const);
 
-export const DEFAULT_DELEGATION_DAYS = 90;
-export const MAX_DELEGATION_DAYS = 365;
+export const DEFAULT_DELEGATION_DAYS = 365;
+export const MAX_DELEGATION_DAYS = 3650;
 export const SD_HASH_RESOURCE_PREFIX = "urn:tinycloud:sd-hash:";
 
 const RECAP_STATEMENT = "I further authorize the stated URI to perform the following actions on my behalf:";

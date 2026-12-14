@@ -22,7 +22,14 @@ import {
   createStartRequest,
 } from "./node-proof.js";
 import { EMAIL_BINDING_DOMAIN, emailBindingBytes } from "./onboarding-binding.js";
-import { ROOT_ABILITIES, composeRootDelegation, ownerResourcePrefix } from "./root-delegation.js";
+import {
+  DEFAULT_DELEGATION_DAYS,
+  MAX_DELEGATION_DAYS,
+  ROOT_ABILITIES,
+  clampDelegationDays,
+  composeRootDelegation,
+  ownerResourcePrefix,
+} from "./root-delegation.js";
 import { schemaMigrationSql } from "./schema.js";
 import { START_CLIENT_JS } from "./start-bundle.js";
 import { TOS_VERSION, tosHash, tosResourceUri } from "./terms.js";
@@ -169,7 +176,7 @@ test("fixed-seed wire vectors match TinyCloud cross-repo contract", async () => 
     nodeDid: fixedNodeDid,
     nonce: "0123456789abcdef0123456789abcdef",
     issuedAtMs: fixedNowMs,
-    expiresAtMs: fixedNowMs + 90 * 86400 * 1000,
+    expiresAtMs: fixedNowMs + DEFAULT_DELEGATION_DAYS * 86400 * 1000,
     tosVersion: TOS_VERSION,
     tosUri: tosResourceUri(hash),
   });
@@ -316,21 +323,39 @@ test("onboarding records ToS acceptance, binds email, and produces a valid sdk-c
     assert.deepEqual(Object.keys(parsed.attenuation[resource]).sort(), [...ROOT_ABILITIES]);
     const lifetimeDays =
       (Date.parse(delegation.expiresAt as string) - Date.parse(delegation.issuedAt as string)) / 86400000;
-    assert.equal(lifetimeDays, 90);
+    assert.equal(lifetimeDays, 365);
 
     // Delegation GET by CID returns revocation status
     const byCid = await callWorker(harness, "GET", `/api/v1/delegations/${delegation.cid}`);
     assert.equal(byCid.status, 200);
     assert.equal(byCid.json!.revokedAt, null);
 
-    // Returning account adds a second node without proving email again, and days > 365 clamps cleanly to 365
+    // Returning account adds a second node without proving email again, supporting multi-year days
     const node2 = makeEd25519Keypair();
     const again = await onboard(harness, { eth, node: node2, withEmail: false, days: 999 });
     assert.equal(again.prep.email, null);
     assert.equal(
       (Date.parse(again.delegation.expiresAt as string) - Date.parse(again.delegation.issuedAt as string)) / 86400000,
-      365
+      999
     );
+
+    // Explicit days > 3650 clamp cleanly to 3650
+    const node3 = makeEd25519Keypair();
+    const capped = await onboard(harness, { eth, node: node3, withEmail: false, days: 5000 });
+    assert.equal(
+      (Date.parse(capped.delegation.expiresAt as string) - Date.parse(capped.delegation.issuedAt as string)) / 86400000,
+      3650
+    );
+
+    assert.equal(DEFAULT_DELEGATION_DAYS, 365);
+    assert.equal(MAX_DELEGATION_DAYS, 3650);
+    assert.equal(clampDelegationDays(undefined), 365);
+    assert.equal(clampDelegationDays(0), 365);
+    assert.equal(clampDelegationDays(-1), 365);
+    assert.equal(clampDelegationDays(1), 1);
+    assert.equal(clampDelegationDays(999), 999);
+    assert.equal(clampDelegationDays(3650), 3650);
+    assert.equal(clampDelegationDays(3651), 3650);
   } finally {
     harness.close();
   }
@@ -900,7 +925,7 @@ test("pages: /health, /terms, /terms.md, /start (no raw SIWE <pre>), /start/star
       assert.ok(csp.includes(origin), `CSP missing ${origin}`);
     }
 
-    // ?agent= param fallback works
+    // ?agent= param fallback works and omits days -> defaults to 365 days
     const agentFallback = await callWorker(
       harness,
       "GET",
@@ -908,6 +933,16 @@ test("pages: /health, /terms, /terms.md, /start (no raw SIWE <pre>), /start/star
     );
     assert.equal(agentFallback.status, 200);
     assert.ok(agentFallback.text.includes(nodeCode(node.did)));
+    assert.ok(agentFallback.text.includes("365 days"));
+
+    // Over-max days query clamps cleanly to 3650 days
+    const clampedStart = await callWorker(
+      harness,
+      "GET",
+      `/start?node=${encodeURIComponent(node.did)}&req=${encodeURIComponent(req)}&days=5000`
+    );
+    assert.equal(clampedStart.status, 200);
+    assert.ok(clampedStart.text.includes("3650 days"));
 
     // Missing start request renders incomplete page
     const bare = await callWorker(harness, "GET", `/start?node=${encodeURIComponent(node.did)}`);
