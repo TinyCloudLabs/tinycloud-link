@@ -1,182 +1,153 @@
-import dns from "node:dns";
+// DNS-over-HTTPS (DoH) TXT propagation checker for Cloudflare Workers.
+// Queries Cloudflare DoH and Google DoH over standard fetch() with per-query timeouts.
 
-/** Zone whose authoritative nameservers we consult directly (bypasses recursive caching). */
-const DEFAULT_ZONE = "tinycloud.link";
-const DEFAULT_PUBLIC_RESOLVER_IP = "1.1.1.1";
-const DEFAULT_POLL_INTERVAL_MS = 2000;
-const DEFAULT_AUTHORITATIVE_GRACE_MS = 10000;
-const DEFAULT_QUERY_TIMEOUT_MS = 5000;
+export const CLOUDFLARE_DOH_URL = "https://cloudflare-dns.com/dns-query";
+export const GOOGLE_DOH_URL = "https://dns.google/resolve";
 
-export interface TxtResolver {
-  resolveTxt(hostname: string): Promise<string[][]>;
+const DEFAULT_INITIAL_DELAY_MS = 5_000;
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const DEFAULT_AUTHORITATIVE_GRACE_MS = 5_000;
+const DEFAULT_TIMEOUT_MS = 90_000;
+const DEFAULT_QUERY_TIMEOUT_MS = 5_000;
+
+interface DohAnswer {
+  type?: number;
+  data?: string;
 }
 
-export type AuthoritativeResolverFactory = (
-  zone: string,
-  queryTimeoutMs: number
-) => Promise<TxtResolver>;
+interface DohResponse {
+  Status?: number;
+  Answer?: DohAnswer[];
+}
 
 export interface WaitForTxtPropagationOptions {
-  /** Zone to resolve NS records for. Defaults to the tinycloud.link registrable domain. */
-  zone?: string;
-  publicResolverIp?: string;
-  /** Delay before the first poll, so we don't burn the timeout budget on certain early misses. */
   initialDelayMs?: number;
-  /** Overall budget before giving up. */
   timeoutMs?: number;
   pollIntervalMs?: number;
-  /** Extra wait required after the authoritative servers first show the record, since they're a
-   *  single vantage point rather than a proxy for what the CA's validators will see. */
-  authoritativeGraceMs?: number;
-  /** Per-DNS-query timeout; a hung query counts as "not visible yet" rather than blocking. */
+  graceMs?: number;
   queryTimeoutMs?: number;
-  /** Injectable for tests; defaults to a real resolver pointed at publicResolverIp. */
-  publicResolver?: TxtResolver;
-  /** Injectable for tests; defaults to resolving the zone's NS records to a real resolver. */
-  authoritativeResolverFactory?: AuthoritativeResolverFactory;
+  primaryDohUrl?: string;
+  secondaryDohUrl?: string;
+  fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
-}
-
-function envInt(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Races a promise against a timeout, resolving to `onTimeout` instead of hanging forever. */
-async function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: T): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeoutPromise = new Promise<T>((resolve) => {
-    timer = setTimeout(() => resolve(onTimeout), ms);
+function parseTxtData(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('"')) return trimmed;
+  let out = "";
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && /\s/.test(trimmed[i])) i++;
+    if (i >= trimmed.length) break;
+    if (trimmed[i] === '"') {
+      i++;
+      while (i < trimmed.length && trimmed[i] !== '"') {
+        if (trimmed[i] === "\\" && i + 1 < trimmed.length) {
+          i++;
+        }
+        out += trimmed[i++];
+      }
+      if (trimmed[i] === '"') i++;
+    } else {
+      while (i < trimmed.length && !/\s/.test(trimmed[i])) {
+        out += trimmed[i++];
+      }
+    }
+  }
+  return out;
+}
+
+async function queryDohTxt(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  recordName: string,
+  expectedValue: string,
+  queryTimeoutMs: number
+): Promise<boolean> {
+  const url = `${baseUrl}?name=${encodeURIComponent(recordName)}&type=TXT`;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const requestPromise = fetchImpl(url, {
+    headers: { Accept: "application/dns-json" },
+    ...(controller ? { signal: controller.signal } : {}),
+  })
+    .then(async (res) => {
+      if (!res.ok) return false;
+      const json = (await res.json()) as DohResponse;
+      if (!Array.isArray(json.Answer)) return false;
+      return json.Answer.some(
+        (ans) => ans.type === 16 && typeof ans.data === "string" && parseTxtData(ans.data) === expectedValue
+      );
+    })
+    .catch(() => false);
+
+  const timeoutPromise = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => {
+      controller?.abort();
+      resolve(false);
+    }, queryTimeoutMs);
   });
+
   try {
-    return await Promise.race([promise, timeoutPromise]);
+    return await Promise.race([requestPromise, timeoutPromise]);
   } finally {
-    clearTimeout(timer!);
+    if (timer !== undefined) clearTimeout(timer);
   }
-}
-
-async function safeResolveTxt(
-  resolver: TxtResolver,
-  hostname: string,
-  queryTimeoutMs: number
-): Promise<string[][]> {
-  return withTimeout(
-    resolver.resolveTxt(hostname).catch(() => [] as string[][]),
-    queryTimeoutMs,
-    []
-  );
-}
-
-function containsValue(records: string[][], expectedValue: string): boolean {
-  return records.some((parts) => parts.join("").trim() === expectedValue);
 }
 
 /**
- * Default authoritative resolver: resolves the zone's NS records once, resolves each nameserver
- * hostname to an IP, and queries those IPs directly (skipping any recursive resolver's cache).
- */
-async function buildAuthoritativeResolver(
-  zone: string,
-  queryTimeoutMs: number
-): Promise<TxtResolver> {
-  const nsHosts = await withTimeout(dns.promises.resolveNs(zone), queryTimeoutMs, []);
-  if (nsHosts.length === 0) {
-    throw new Error(`no NS records found for zone ${zone}`);
-  }
-
-  const ips: string[] = [];
-  for (const host of nsHosts) {
-    const addrs = await withTimeout(
-      dns.promises.resolve4(host).catch(() => [] as string[]),
-      queryTimeoutMs,
-      []
-    );
-    ips.push(...addrs);
-  }
-  if (ips.length === 0) {
-    throw new Error(`could not resolve any nameserver addresses for zone ${zone} (ns: ${nsHosts.join(", ")})`);
-  }
-
-  const resolver = new dns.promises.Resolver({ timeout: queryTimeoutMs, tries: 1 });
-  resolver.setServers(ips);
-  return resolver;
-}
-
-/**
- * Polls DNS until an ACME dns-01 challenge TXT value is actually visible, instead of guessing
- * with a fixed sleep. Checks a public recursive resolver (1.1.1.1, a reasonable proxy for what
- * most CA validation vantage points will see) and the zone's own authoritative nameservers
- * (queried directly). Resolves as soon as the public resolver shows the value, or once the
- * authoritative servers have shown it for at least `authoritativeGraceMs`. Throws if neither
- * happens within `timeoutMs`.
+ * Polls DNS-over-HTTPS until the ACME DNS-01 TXT value is visible on Google DoH
+ * or consistently visible on Cloudflare DoH for `graceMs`.
  */
 export async function waitForTxtPropagation(
   recordName: string,
   expectedValue: string,
   options: WaitForTxtPropagationOptions = {}
 ): Promise<void> {
-  const zone = options.zone ?? DEFAULT_ZONE;
-  const publicResolverIp = options.publicResolverIp ?? DEFAULT_PUBLIC_RESOLVER_IP;
-  const initialDelayMs = options.initialDelayMs ?? envInt("ACME_PROPAGATION_DELAY_MS", 10000);
-  const timeoutMs = options.timeoutMs ?? envInt("ACME_PROPAGATION_TIMEOUT_MS", 120000);
+  const initialDelayMs = options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  const authoritativeGraceMs = options.authoritativeGraceMs ?? DEFAULT_AUTHORITATIVE_GRACE_MS;
+  const graceMs = options.graceMs ?? DEFAULT_AUTHORITATIVE_GRACE_MS;
   const queryTimeoutMs = options.queryTimeoutMs ?? DEFAULT_QUERY_TIMEOUT_MS;
+  const primaryDohUrl = options.primaryDohUrl ?? CLOUDFLARE_DOH_URL;
+  const secondaryDohUrl = options.secondaryDohUrl ?? GOOGLE_DOH_URL;
+  const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? (() => Date.now());
-
-  const publicResolver =
-    options.publicResolver ??
-    (() => {
-      const resolver = new dns.promises.Resolver({ timeout: queryTimeoutMs, tries: 1 });
-      resolver.setServers([publicResolverIp]);
-      return resolver;
-    })();
-
-  const authoritativeResolverFactory = options.authoritativeResolverFactory ?? buildAuthoritativeResolver;
 
   const start = now();
   if (initialDelayMs > 0) {
     await sleep(initialDelayMs);
   }
 
-  let authoritativeResolver: TxtResolver | null = null;
-  let authoritativeUnavailable = false;
-  let authoritativeFirstVisibleAt: number | null = null;
+  let primaryFirstVisibleAt: number | null = null;
 
   for (;;) {
-    const publicRecords = await safeResolveTxt(publicResolver, recordName, queryTimeoutMs);
-    if (containsValue(publicRecords, expectedValue)) {
+    const [secondaryVisible, primaryVisible] = await Promise.all([
+      queryDohTxt(fetchImpl, secondaryDohUrl, recordName, expectedValue, queryTimeoutMs),
+      queryDohTxt(fetchImpl, primaryDohUrl, recordName, expectedValue, queryTimeoutMs),
+    ]);
+
+    if (secondaryVisible) {
       return;
     }
 
-    if (!authoritativeResolver && !authoritativeUnavailable) {
-      try {
-        authoritativeResolver = await authoritativeResolverFactory(zone, queryTimeoutMs);
-      } catch {
-        authoritativeUnavailable = true;
+    if (primaryVisible) {
+      if (primaryFirstVisibleAt === null) {
+        primaryFirstVisibleAt = now();
       }
-    }
-
-    if (authoritativeResolver) {
-      const authoritativeRecords = await safeResolveTxt(authoritativeResolver, recordName, queryTimeoutMs);
-      if (containsValue(authoritativeRecords, expectedValue)) {
-        if (authoritativeFirstVisibleAt === null) {
-          authoritativeFirstVisibleAt = now();
-        }
-        if (now() - authoritativeFirstVisibleAt >= authoritativeGraceMs) {
-          return;
-        }
-      } else {
-        authoritativeFirstVisibleAt = null;
+      if (now() - primaryFirstVisibleAt >= graceMs) {
+        return;
       }
+    } else {
+      primaryFirstVisibleAt = null;
     }
 
     if (now() - start >= timeoutMs) {

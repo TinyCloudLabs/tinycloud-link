@@ -1,29 +1,38 @@
 import * as x509 from "@peculiar/x509";
 import { isPrivateAddress } from "./ip.js";
-import { isSupportedSubject, verifySignedPayload } from "./crypto-verify.js";
 
 export const DOMAIN_SUFFIX = "local.tinycloud.link";
+export const REMOTE_DOMAIN_SUFFIX = "tinycloud.link";
 export const MAX_LAN_IPS = 8;
+export const DEFAULT_NAME_RELEASE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+export const NAME_LIMITS = Object.freeze({ free: 5, paid: 50 });
 
 export function fqdnForName(name: string): string {
   return `${name}.${DOMAIN_SUFFIX}`;
 }
-
-// The tunnel relay's namespace: <name>.tinycloud.link (the public apex zone,
-// not the LAN-only local.tinycloud.link zone above). A name claimed via
-// PUT /v1/names/:name is the same name a subject can open a tunnel for --
-// there is one name registry, two surfaces (LAN A/AAAA records vs. a remote
-// WebSocket tunnel).
-export const REMOTE_DOMAIN_SUFFIX = "tinycloud.link";
 
 export function remoteFqdnForName(name: string): string {
   return `${name}.${REMOTE_DOMAIN_SUFFIX}`;
 }
 
 const NAME_LABEL_PATTERN = /^[a-z0-9]([a-z0-9-]{1,30}[a-z0-9])?$/;
+export const GENERATED_NAME_PATTERN = /^tc-[a-z2-7]{12}$/;
+const GENERATED_NAME_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 
-// Reserved so a claimed name can never collide with infrastructure, the
-// zone apex, or a future first-party subdomain under local.tinycloud.link.
+export function isGeneratedNameLabel(name: string): boolean {
+  return GENERATED_NAME_PATTERN.test(name.toLowerCase());
+}
+
+/** Generates a DNS-safe random node label (`tc-<12 lowercase base32 chars>`). */
+export function generateNameLabel(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(12));
+  let suffix = "";
+  for (const byte of bytes) {
+    suffix += GENERATED_NAME_ALPHABET[byte & 31];
+  }
+  return `tc-${suffix}`;
+}
+
 export const RESERVED_NAMES: ReadonlySet<string> = new Set([
   "www",
   "api",
@@ -50,6 +59,9 @@ export const RESERVED_NAMES: ReadonlySet<string> = new Set([
   "v1",
   "test",
   "staging",
+  "start",
+  "terms",
+  "openkey",
 ]);
 
 export class NameError extends Error {
@@ -81,28 +93,7 @@ export function validateNameLabel(name: unknown): string {
   return lower;
 }
 
-function validateSubject(subject: unknown): string {
-  if (typeof subject !== "string" || !isSupportedSubject(subject)) {
-    throw new NameError("subject must be a did:pkh or did:key DID");
-  }
-  return subject;
-}
-
-function validateSequence(sequence: unknown): number {
-  if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 0) {
-    throw new NameError("sequence must be a non-negative safe integer");
-  }
-  return sequence;
-}
-
-function validateSignature(signature: unknown): string {
-  if (typeof signature !== "string" || signature.length === 0) {
-    throw new NameError("signature must be a non-empty string");
-  }
-  return signature;
-}
-
-function validateLanIps(lanIps: unknown): string[] {
+export function validateLanIps(lanIps: unknown): string[] {
   if (!Array.isArray(lanIps) || lanIps.length === 0) {
     throw new NameError("lanIps must be a non-empty array");
   }
@@ -117,235 +108,16 @@ function validateLanIps(lanIps: unknown): string[] {
   return [...(lanIps as string[])];
 }
 
-// --- claim (PUT /v1/names/:name) ---
-
-export interface NameClaimPayload {
-  version: 1;
-  action: "claim";
-  name: string;
-  subject: string;
-  lanIps: string[];
-  sequence: number;
-}
-
-export interface NameClaimRecord extends NameClaimPayload {
-  signature: string;
-}
-
-export function canonicalClaimPayload(payload: NameClaimPayload): string {
-  return JSON.stringify({
-    version: payload.version,
-    action: payload.action,
-    name: payload.name,
-    subject: payload.subject,
-    lanIps: payload.lanIps,
-    sequence: payload.sequence,
-  });
-}
-
-export function validateNameClaim(input: unknown): NameClaimRecord {
-  if (input === null || typeof input !== "object") {
-    throw new NameError("body must be an object");
-  }
-  const body = input as Partial<NameClaimRecord>;
-  if (body.version !== 1) {
-    throw new NameError("version must be 1");
-  }
-  if (body.action !== "claim") {
-    throw new NameError('action must be "claim"');
-  }
-
-  return {
-    version: 1,
-    action: "claim",
-    name: validateNameLabel(body.name),
-    subject: validateSubject(body.subject),
-    lanIps: validateLanIps(body.lanIps),
-    sequence: validateSequence(body.sequence),
-    signature: validateSignature(body.signature),
-  };
-}
-
-export async function verifyNameClaim(record: NameClaimRecord): Promise<boolean> {
-  return verifySignedPayload(record.subject, canonicalClaimPayload(record), record.signature);
-}
-
-// --- delete (DELETE /v1/names/:name) ---
-
-export interface NameDeletePayload {
-  version: 1;
-  action: "delete";
-  name: string;
-  subject: string;
-  sequence: number;
-}
-
-export interface NameDeleteRecord extends NameDeletePayload {
-  signature: string;
-}
-
-export function canonicalDeletePayload(payload: NameDeletePayload): string {
-  return JSON.stringify({
-    version: payload.version,
-    action: payload.action,
-    name: payload.name,
-    subject: payload.subject,
-    sequence: payload.sequence,
-  });
-}
-
-export function validateNameDelete(input: unknown): NameDeleteRecord {
-  if (input === null || typeof input !== "object") {
-    throw new NameError("body must be an object");
-  }
-  const body = input as Partial<NameDeleteRecord>;
-  if (body.version !== 1) {
-    throw new NameError("version must be 1");
-  }
-  if (body.action !== "delete") {
-    throw new NameError('action must be "delete"');
-  }
-
-  return {
-    version: 1,
-    action: "delete",
-    name: validateNameLabel(body.name),
-    subject: validateSubject(body.subject),
-    sequence: validateSequence(body.sequence),
-    signature: validateSignature(body.signature),
-  };
-}
-
-export async function verifyNameDelete(record: NameDeleteRecord): Promise<boolean> {
-  return verifySignedPayload(record.subject, canonicalDeletePayload(record), record.signature);
-}
-
-// --- tunnel registration (first frame sent over wss://.../v1/tunnel/:name) ---
-//
-// Same signed-payload scheme as claim/delete/cert above: the node proves it
-// owns `name` (already claimed via PUT /v1/names/:name) with a signature
-// over a canonical payload and a strictly-increasing sequence, reusing the
-// name record's own sequence counter for replay protection.
-
-export interface TunnelAuthPayload {
-  version: 1;
-  action: "tunnel";
-  name: string;
-  subject: string;
-  sequence: number;
-}
-
-export interface TunnelAuthRecord extends TunnelAuthPayload {
-  signature: string;
-}
-
-export function canonicalTunnelAuthPayload(payload: TunnelAuthPayload): string {
-  return JSON.stringify({
-    version: payload.version,
-    action: payload.action,
-    name: payload.name,
-    subject: payload.subject,
-    sequence: payload.sequence,
-  });
-}
-
-export function validateTunnelAuth(input: unknown): TunnelAuthRecord {
-  if (input === null || typeof input !== "object") {
-    throw new NameError("body must be an object");
-  }
-  const body = input as Partial<TunnelAuthRecord>;
-  if (body.version !== 1) {
-    throw new NameError("version must be 1");
-  }
-  if (body.action !== "tunnel") {
-    throw new NameError('action must be "tunnel"');
-  }
-
-  return {
-    version: 1,
-    action: "tunnel",
-    name: validateNameLabel(body.name),
-    subject: validateSubject(body.subject),
-    sequence: validateSequence(body.sequence),
-    signature: validateSignature(body.signature),
-  };
-}
-
-export async function verifyTunnelAuth(record: TunnelAuthRecord): Promise<boolean> {
-  return verifySignedPayload(record.subject, canonicalTunnelAuthPayload(record), record.signature);
-}
-
-// --- cert request (POST /v1/certs/:name) ---
-
-export interface CertRequestPayload {
-  version: 1;
-  action: "cert";
-  name: string;
-  subject: string;
-  csr: string;
-  sequence: number;
-}
-
-export interface CertRequestRecord extends CertRequestPayload {
-  signature: string;
-}
-
-export function canonicalCertRequestPayload(payload: CertRequestPayload): string {
-  return JSON.stringify({
-    version: payload.version,
-    action: payload.action,
-    name: payload.name,
-    subject: payload.subject,
-    csr: payload.csr,
-    sequence: payload.sequence,
-  });
-}
-
-export function validateCertRequest(input: unknown): CertRequestRecord {
-  if (input === null || typeof input !== "object") {
-    throw new NameError("body must be an object");
-  }
-  const body = input as Partial<CertRequestRecord>;
-  if (body.version !== 1) {
-    throw new NameError("version must be 1");
-  }
-  if (body.action !== "cert") {
-    throw new NameError('action must be "cert"');
-  }
-  if (typeof body.csr !== "string" || !body.csr.includes("BEGIN CERTIFICATE REQUEST")) {
-    throw new NameError("csr must be a PEM-encoded PKCS#10 certificate request");
-  }
-
-  return {
-    version: 1,
-    action: "cert",
-    name: validateNameLabel(body.name),
-    subject: validateSubject(body.subject),
-    csr: body.csr,
-    sequence: validateSequence(body.sequence),
-    signature: validateSignature(body.signature),
-  };
-}
-
-export async function verifyCertRequest(record: CertRequestRecord): Promise<boolean> {
-  return verifySignedPayload(record.subject, canonicalCertRequestPayload(record), record.signature);
-}
-
-// OID for the subjectAltName X.509 extension (RFC 5280).
 const SUBJECT_ALT_NAME_OID = "2.5.29.17";
 
 /**
- * Enforces that the CSR's CN and its complete SAN set is exactly the
- * expected <name>.local.tinycloud.link domain as a single dNSName entry --
- * nothing broader, nothing else, no SAN entries of any other type.
- *
- * Parses with @peculiar/x509 (not node-forge): forge cannot parse CSRs with
- * an EC (e.g. ECDSA P-256) public key at all ("OID is not RSA"), which would
- * reject every ECDSA node CSR outright regardless of its CN/SAN. @peculiar/x509
- * parses the CSR's subject and extensions independently of the key algorithm,
- * so RSA and ECDSA CSRs are validated identically.
+ * Verifies that the CSR's CN and complete SAN set match `expectedDomain`
+ * as a single dNSName entry.
  */
 export function assertCsrMatchesDomain(csrPem: string, expectedDomain: string): void {
+  if (typeof csrPem !== "string" || !csrPem.includes("BEGIN CERTIFICATE REQUEST")) {
+    throw new NameError("csr must be a PEM-encoded PKCS#10 certificate request");
+  }
   let csr: x509.Pkcs10CertificateRequest;
   try {
     csr = new x509.Pkcs10CertificateRequest(csrPem);
@@ -354,7 +126,6 @@ export function assertCsrMatchesDomain(csrPem: string, expectedDomain: string): 
   }
 
   const cn = csr.subjectName.getField("CN")[0];
-
   const sanExtension = csr.extensions.find((ext) => ext.type === SUBJECT_ALT_NAME_OID);
   const altNames =
     sanExtension instanceof x509.SubjectAlternativeNameExtension ? sanExtension.names.items : [];
@@ -366,7 +137,6 @@ export function assertCsrMatchesDomain(csrPem: string, expectedDomain: string): 
     }
   }
   const sanNames = altNames.map((entry) => entry.value);
-
   const names = new Set<string>([...(cn ? [cn] : []), ...sanNames]);
 
   if (names.size === 0) {
